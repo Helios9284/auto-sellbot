@@ -66,6 +66,13 @@ TX_FEE_BUFFER_TAO = 0.005
 # Reactive sell tuning (UNSTAKE_ADDRESSES / mirror sell)
 SELL_COOLDOWN_BLOCKS = int(os.getenv("SELL_COOLDOWN_BLOCKS", "0"))
 SELL_ERA_PERIOD = int(os.getenv("SELL_ERA_PERIOD", "32"))
+# Re-sign sells every N blocks (era stays valid; cuts stake/nonce RPC load).
+PRESIGN_EVERY_BLOCKS = max(1, int(os.getenv("PRESIGN_EVERY_BLOCKS", "8")))
+# Mempool mode: on | off | auto
+# on/auto = always try author_pendingExtrinsics (required to sell before inclusion).
+# off = block events/extrinsics only.
+_MEMPOOL_MODE_RAW = os.getenv("MEMPOOL_MODE", "on").strip().lower()
+MEMPOOL_MODE = _MEMPOOL_MODE_RAW if _MEMPOOL_MODE_RAW in ("auto", "on", "off") else "on"
 
 # Copy-trade: ss58 addresses to mirror (comma-separated in .env)
 WATCH_ADDRESSES: list[str] = [
@@ -279,6 +286,55 @@ async def buy_now(subtensor: AsyncSubtensor, wallet,
 
 # ── Core sell ──────────────────────────────────────────────────────────────────
 
+def _scale_int(value) -> int:
+    """
+    Coerce SCALE-decoded Compact / nested values to int.
+    async-substrate often returns Compact<u64>/Compact<u16> as (n,) tuples.
+    """
+    while isinstance(value, (tuple, list)):
+        if not value:
+            return 0
+        value = value[0]
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, str):
+        return int(value, 0) if value.startswith(("0x", "0X")) else int(value)
+    if isinstance(value, dict):
+        for key in ("value", "bits", "stake", "amount"):
+            if key in value:
+                return _scale_int(value[key])
+    raise TypeError(f"cannot coerce to int: {type(value).__name__}={value!r}")
+
+
+def _scale_account_bytes(raw) -> bytes:
+    """Normalize AccountId from nested tuple/list/bytes SCALE shapes."""
+    while isinstance(raw, (tuple, list)) and len(raw) == 1:
+        raw = raw[0]
+    if isinstance(raw, (bytes, bytearray)):
+        return bytes(raw)
+    if isinstance(raw, (tuple, list)):
+        return bytes(raw)
+    if isinstance(raw, str):
+        h = raw[2:] if raw.startswith(("0x", "0X")) else raw
+        return bytes.fromhex(h)
+    raise TypeError(f"cannot coerce AccountId: {type(raw).__name__}")
+
+
+def _stake_entry_fields(entry) -> tuple[object, object, object]:
+    """
+    Extract (hotkey, netuid, stake) from a StakeInfo entry.
+    Supports dict keys and positional SCALE structs.
+    """
+    if isinstance(entry, dict):
+        return entry.get("hotkey"), entry.get("netuid"), entry.get("stake")
+    if isinstance(entry, (tuple, list)) and len(entry) >= 4:
+        # StakeInfo: hotkey, coldkey, netuid, stake, ...
+        return entry[0], entry[2], entry[3]
+    raise TypeError(f"unexpected StakeInfo entry: {type(entry).__name__}")
+
+
 async def _get_stake_positions(subtensor: AsyncSubtensor,
                                coldkey_ss58: str) -> list[dict]:
     """
@@ -291,20 +347,20 @@ async def _get_stake_positions(subtensor: AsyncSubtensor,
         result = await subtensor.substrate.runtime_call(
             "StakeInfoRuntimeApi", "get_stake_info_for_coldkey", [coldkey_ss58]
         )
+        rows = result.value
+        # Some decoders wrap Vec as a single-element container.
+        if isinstance(rows, dict):
+            rows = rows.get("vec") or rows.get("value") or []
         positions = []
-        for entry in result.value:
-            stake_rao = int(entry["stake"])
+        for entry in rows or []:
+            hotkey_raw, netuid_raw, stake_raw = _stake_entry_fields(entry)
+            stake_rao = _scale_int(stake_raw)
             if stake_rao <= 0:
                 continue
-            raw = entry["hotkey"]
-            # Decode nested tuple format: ((b1,...,b32),) or (b1,...,b32)
-            if isinstance(raw, (tuple, list)) and isinstance(raw[0], (tuple, list)):
-                raw = bytes(raw[0])
-            else:
-                raw = bytes(raw)
+            raw = _scale_account_bytes(hotkey_raw)
             positions.append({
                 "hotkey_ss58": ss58_encode(raw, ss58_format=42),
-                "netuid":      int(entry["netuid"]),
+                "netuid":      _scale_int(netuid_raw),
                 "stake_rao":   stake_rao,
             })
         return positions
@@ -606,8 +662,11 @@ class UnstakeWatcher:
     Single-purpose hot path: when UNSTAKE_ADDRESSES stake on a subnet where we
     hold alpha, submit a pre-signed remove_stake_full_limit immediately.
 
-    Main loop = author_pendingExtrinsics; presign refresh + block fallback
-    run in a background task.  UNSTAKE_ADDRESSES is reloaded when .env changes.
+    Design for public RPCs (speed + low load):
+      - ONE serial loop (no parallel mempool/block RPC storms)
+      - Adaptive mempool poll: stay as fast as the endpoint allows
+      - Presign kept warm but refreshed every PRESIGN_EVERY_BLOCKS (not every block)
+      - Trigger submit stays instant (cached raw extrinsic)
     """
 
     def __init__(self, wallet: Wallet, network: str, tip: int,
@@ -616,6 +675,7 @@ class UnstakeWatcher:
         self.network = network
         self.tip = tip
         self._sell_era_period = SELL_ERA_PERIOD
+        self._presign_every = PRESIGN_EVERY_BLOCKS
         self._unstake_ids: set[bytes] = set()
         self._unstake_ss58_lower: set[str] = set()
         self._env_mtime: float = ENV_FILE.stat().st_mtime if ENV_FILE.exists() else 0.0
@@ -624,10 +684,116 @@ class UnstakeWatcher:
         self._pos_cache: list[dict] = []
         self._held_netuids: set[int] = set()
         self._current_block: int = 0
+        self._last_presign_block: int = 0
         self._cached_nonce: int | None = None
         self._seen: set[str] = set()
         self._sell_inflight: set[int] = set()
         self._block_done: set[int] = set()
+        self._poll_log_at: float = 0.0
+
+    @staticmethod
+    def _rpc_limited(exc: object | None = None) -> bool:
+        if exc is None:
+            return False
+        err = str(exc).lower()
+        return (
+            "work limit" in err
+            or "rate limit" in err
+            or "too many" in err
+            or "temporarily banned" in err
+            or "capacity" in err
+        )
+
+    def _is_public_entrypoint(self) -> bool:
+        return "opentensor.ai" in str(self.network).lower()
+
+    @staticmethod
+    def _account_id_from_ss58(addr: str) -> bytes | None:
+        """Decode ss58 → 32-byte AccountId (checksum-valid ss58 required)."""
+        a = (addr or "").strip()
+        if not a:
+            return None
+        try:
+            from scalecodec.utils.ss58 import ss58_decode
+            raw_id = ss58_decode(a)
+            if isinstance(raw_id, str):
+                return bytes.fromhex(raw_id[2:] if raw_id.startswith("0x") else raw_id)
+            if isinstance(raw_id, (bytes, bytearray)):
+                return bytes(raw_id)
+        except Exception:
+            return None
+        return None
+
+    def _is_trigger_account(self, account: bytes | None, ss58: str | None = None) -> bool:
+        if account is not None and account in self._unstake_ids:
+            return True
+        if ss58 and ss58.lower() in self._unstake_ss58_lower:
+            return True
+        if account is not None:
+            try:
+                from scalecodec.utils.ss58 import ss58_encode
+                return ss58_encode(account, ss58_format=42).lower() in self._unstake_ss58_lower
+            except Exception:
+                return False
+        return False
+
+    @staticmethod
+    def _coerce_account_any(val) -> tuple[bytes | None, str | None]:
+        """
+        Normalize event/extrinsic account fields → (account_id32, ss58_or_none).
+        async-substrate often returns AccountId as 32-int tuple / 0x hex / ss58.
+        """
+        if val is None:
+            return None, None
+        if isinstance(val, (bytes, bytearray)) and len(val) == 32:
+            return bytes(val), None
+        if isinstance(val, str):
+            s = val.strip()
+            if s.startswith(("0x", "0X")):
+                try:
+                    raw = bytes.fromhex(s[2:])
+                    return (raw if len(raw) == 32 else None), None
+                except Exception:
+                    return None, None
+            acc = UnstakeWatcher._account_id_from_ss58(s)
+            return acc, s
+        if isinstance(val, (list, tuple)):
+            cur: object = val
+            # unwrap nested ((b0..b31),) shapes
+            while (
+                isinstance(cur, (list, tuple))
+                and len(cur) == 1
+                and isinstance(cur[0], (list, tuple, bytes, bytearray))
+            ):
+                cur = cur[0]
+            if isinstance(cur, (bytes, bytearray)) and len(cur) == 32:
+                return bytes(cur), None
+            if (
+                isinstance(cur, (list, tuple))
+                and len(cur) == 32
+                and all(isinstance(x, int) for x in cur)
+            ):
+                return bytes(cur), None
+        return None, None
+
+    @staticmethod
+    def _coerce_netuid_any(val) -> int | None:
+        if val is None:
+            return None
+        for candidate in (
+            val,
+            getattr(val, "value", None),
+            getattr(val, "bits", None),
+        ):
+            if candidate is None:
+                continue
+            try:
+                n = _scale_int(candidate)
+                if 0 <= n < 4096:
+                    return n
+            except Exception:
+                continue
+        return None
 
     def _load_unstake_addresses(self, unstake_addresses: list[str]) -> None:
         self._unstake_ids.clear()
@@ -637,14 +803,18 @@ class UnstakeWatcher:
             if not a:
                 continue
             self._unstake_ss58_lower.add(a.lower())
-            try:
-                from scalecodec.utils.ss58 import ss58_decode
-                raw_id = ss58_decode(a)
-                if isinstance(raw_id, str):
-                    self._unstake_ids.add(bytes.fromhex(raw_id))
-                elif isinstance(raw_id, (bytes, bytearray)):
-                    self._unstake_ids.add(bytes(raw_id))
-            except Exception:
+            raw_id = self._account_id_from_ss58(a)
+            if raw_id is not None:
+                self._unstake_ids.add(raw_id)
+                # Canonical ss58 (correct checksum case) for event matching.
+                try:
+                    from scalecodec.utils.ss58 import ss58_encode
+                    self._unstake_ss58_lower.add(
+                        ss58_encode(raw_id, ss58_format=42).lower()
+                    )
+                except Exception:
+                    pass
+            else:
                 print(f"[unstake] WARNING: invalid UNSTAKE address {a!r}")
 
     def _maybe_reload_env(self) -> bool:
@@ -813,130 +983,360 @@ class UnstakeWatcher:
                 break
         self._sell_inflight.discard(netuid)
 
-    async def _mempool_loop(self, subtensor: AsyncSubtensor) -> None:
-        while True:
-            try:
-                result = await subtensor.substrate.rpc_request(
-                    "author_pendingExtrinsics", []
+    async def _handle_trigger_buys(
+        self,
+        subtensor: AsyncSubtensor,
+        *,
+        account: bytes | None,
+        ss58: str | None,
+        buy_netuids: list[int],
+        source: str,
+        digest: str | None = None,
+    ) -> None:
+        """Shared sell trigger from mempool or included-block detection."""
+        if not buy_netuids:
+            return
+        if not self._is_trigger_account(account, ss58):
+            return
+        who = (ss58 or (account.hex()[:16] if account else "?"))
+        for netuid in buy_netuids:
+            if netuid not in self._held_netuids:
+                print(
+                    f"[unstake] {source}: trigger {who[:16]}… bought "
+                    f"netuid={netuid} — no stake held (have {sorted(self._held_netuids)}), skip"
                 )
-                for ext_hex in (result.get("result") or []):
-                    if not isinstance(ext_hex, str):
-                        continue
-                    digest = extrinsic_wire_digest(ext_hex)
-                    if digest and digest in self._seen:
-                        continue
-                    account = extract_signer_account_id(ext_hex)
-                    if account not in self._unstake_ids:
-                        continue
-                    buy_netuids = parse_buy_netuids(ext_hex)
-                    for netuid in buy_netuids:
-                        if netuid not in self._held_netuids:
-                            print(f"[unstake] trigger buy netuid={netuid} — no stake held, skip")
-                            continue
-                        if netuid in self._sell_inflight or netuid in self._block_done:
-                            continue
-                        if digest:
-                            self._seen.add(digest)
-                        await self._fire_unstake(subtensor, netuid)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                print(f"[unstake] mempool error: {exc}")
-                await asyncio.sleep(0.05)
+                continue
+            if netuid in self._sell_inflight or netuid in self._block_done:
+                continue
+            if digest:
+                self._seen.add(digest)
+            print(
+                f"\n[unstake] {source}: TRIGGER {who[:16]}… bought "
+                f"netuid={netuid} → sell NOW"
+            )
+            await self._fire_unstake(subtensor, netuid)
 
-    async def _block_loop(self, subtensor: AsyncSubtensor) -> None:
-        last_hash: str | None = None
-        last_block = self._current_block
-        while True:
-            try:
-                self._maybe_reload_env()
-                head_hash = await subtensor.substrate.get_chain_head()
-                if head_hash and head_hash != last_hash:
-                    block = await subtensor.substrate.get_block_number(head_hash)
-                    last_hash = head_hash
-                    if block > last_block:
-                        self._seen.clear()
-                        self._block_done.clear()
-                        last_block = block
-                        await self._refresh_presign(subtensor, block)
-                        await self._block_fallback(subtensor, block)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                print(f"[unstake] block loop error: {exc}")
-            await asyncio.sleep(0.05)
+    async def _scan_mempool_once(self, subtensor: AsyncSubtensor) -> None:
+        """One author_pendingExtrinsics pass; fire presigned sells on match."""
+        result = await subtensor.substrate.rpc_request(
+            "author_pendingExtrinsics", []
+        )
+        if isinstance(result, dict) and result.get("error"):
+            raise RuntimeError(result["error"])
+        pending = result.get("result") or []
+        matched = 0
+        for ext_hex in pending:
+            if not isinstance(ext_hex, str):
+                continue
+            digest = extrinsic_wire_digest(ext_hex)
+            if digest and digest in self._seen:
+                continue
+            account = extract_signer_account_id(ext_hex)
+            if not self._is_trigger_account(account):
+                continue
+            buy_netuids = parse_buy_netuids(ext_hex)
+            if not buy_netuids:
+                continue
+            matched += 1
+            await self._handle_trigger_buys(
+                subtensor,
+                account=account,
+                ss58=None,
+                buy_netuids=buy_netuids,
+                source="mempool",
+                digest=digest,
+            )
+        # Occasional heartbeat so we know mempool polling is alive.
+        now = time.monotonic()
+        if now - self._poll_log_at >= 30.0:
+            self._poll_log_at = now
+            print(
+                f"[unstake] mempool ok  pending={len(pending)}  "
+                f"triggers_hit={matched}  held={sorted(self._held_netuids)}"
+            )
 
-    async def _block_fallback(self, subtensor: AsyncSubtensor, block_number: int) -> None:
-        """Safety net when mempool hides the trigger tx (MEV shield)."""
+    def _ext_to_hex(self, ext) -> str | None:
+        """Best-effort extrinsic → 0x hex for wire parsing."""
         try:
-            block_hash = await subtensor.substrate.get_block_hash(block_number)
+            if isinstance(ext, str):
+                return ext if ext.startswith("0x") else "0x" + ext
+            data = getattr(ext, "data", None)
+            if data is not None:
+                inner = getattr(data, "data", data)
+                if hasattr(inner, "hex"):
+                    h = inner.hex()
+                    return h if str(h).startswith("0x") else "0x" + str(h)
+                if isinstance(inner, (bytes, bytearray)):
+                    return "0x" + bytes(inner).hex()
+            if hasattr(ext, "hex"):
+                h = ext.hex()
+                return h if str(h).startswith("0x") else "0x" + str(h)
+        except Exception:
+            return None
+        return None
+
+    async def _scan_block_extrinsics(
+        self, subtensor: AsyncSubtensor, block_hash: str, block_number: int,
+    ) -> None:
+        """Detect trigger buys from included extrinsics (wire parse)."""
+        try:
+            block = await subtensor.substrate.get_block(block_hash=block_hash)
+        except Exception as exc:
+            print(f"[unstake] block #{block_number} get_block error: {exc}")
+            return
+        extrinsics = []
+        if isinstance(block, dict):
+            extrinsics = block.get("extrinsics") or []
+            if not extrinsics and isinstance(block.get("block"), dict):
+                extrinsics = block["block"].get("extrinsics") or []
+        for ext in extrinsics:
+            ext_hex = self._ext_to_hex(ext)
+            if not ext_hex:
+                continue
+            account = extract_signer_account_id(ext_hex)
+            buy_netuids = parse_buy_netuids(ext_hex)
+            if not buy_netuids:
+                continue
+            await self._handle_trigger_buys(
+                subtensor,
+                account=account,
+                ss58=extract_signer_ss58(ext_hex),
+                buy_netuids=buy_netuids,
+                source=f"block-ext#{block_number}",
+            )
+
+    async def _scan_block_events(
+        self, subtensor: AsyncSubtensor, block_hash: str, block_number: int,
+    ) -> tuple[int, int]:
+        """
+        Detect trigger buys from StakeAdded events.
+        Returns (stake_added_seen, trigger_matches_attempted).
+        """
+        try:
             events = await subtensor.substrate.get_events(block_hash)
         except Exception as exc:
             print(f"[unstake] block #{block_number} events error: {exc}")
-            return
+            return 0, 0
 
+        stake_added = 0
+        trigger_hits = 0
         for event in events:
             try:
                 ev = event.value if hasattr(event, "value") else event
-                if ev.get("module_id") != "SubtensorModule":
-                    continue
-                if ev.get("event_id") != "StakeAdded":
-                    continue
-                attrs = ev.get("attributes", [])
+                if not isinstance(ev, dict):
+                    # Some decoders expose event_id at top level
+                    mod = getattr(event, "module_id", None) or getattr(event, "pallet", None)
+                    eid = getattr(event, "event_id", None) or getattr(event, "name", None)
+                    if str(mod) != "SubtensorModule" or str(eid) != "StakeAdded":
+                        continue
+                    attrs = getattr(event, "attributes", None) or getattr(event, "value", [])
+                else:
+                    mod = ev.get("module_id") or ev.get("pallet")
+                    eid = ev.get("event_id") or ev.get("event") or ev.get("name")
+                    if mod != "SubtensorModule" or eid != "StakeAdded":
+                        continue
+                    attrs = ev.get("attributes", [])
+
+                stake_added += 1
+                cold_raw = None
+                netuid = None
                 if isinstance(attrs, dict):
-                    coldkey = str(attrs.get("coldkey", ""))
-                    netuid = attrs.get("netuid") or attrs.get("netuid_id")
+                    cold_raw = (
+                        attrs.get("coldkey")
+                        or attrs.get("coldkey_account")
+                        or attrs.get("arg0")
+                    )
+                    netuid = self._coerce_netuid_any(
+                        attrs.get("netuid")
+                        or attrs.get("netuid_id")
+                        or attrs.get("net_uid")
+                        or attrs.get("arg4")
+                    )
                 elif isinstance(attrs, (list, tuple)) and len(attrs) >= 5:
-                    coldkey = str(attrs[0])
-                    netuid = attrs[4]
+                    # StakeAdded: coldkey, hotkey, tao, alpha, netuid, fee
+                    cold_raw = attrs[0]
+                    netuid = self._coerce_netuid_any(attrs[4])
                 else:
                     continue
-                try:
-                    netuid = int(netuid)
-                except (ValueError, TypeError):
+
+                if netuid is None:
                     continue
-                if netuid < 0 or netuid not in self._held_netuids:
+
+                account, ss58 = self._coerce_account_any(cold_raw)
+                if not self._is_trigger_account(account, ss58):
                     continue
-                if netuid in self._block_done or netuid in self._sell_inflight:
-                    continue
-                matched = coldkey.lower() in self._unstake_ss58_lower
-                if not matched:
-                    try:
-                        from scalecodec.utils.ss58 import ss58_decode
-                        raw_id = ss58_decode(coldkey)
-                        if isinstance(raw_id, str):
-                            matched = bytes.fromhex(raw_id) in self._unstake_ids
-                        elif isinstance(raw_id, (bytes, bytearray)):
-                            matched = bytes(raw_id) in self._unstake_ids
-                    except Exception:
-                        pass
-                if not matched:
-                    continue
-                print(f"[unstake] block #{block_number} fallback netuid={netuid}")
-                await self._fire_unstake(subtensor, netuid)
+                trigger_hits += 1
+                await self._handle_trigger_buys(
+                    subtensor,
+                    account=account,
+                    ss58=ss58,
+                    buy_netuids=[netuid],
+                    source=f"block-evt#{block_number}",
+                )
             except Exception:
-                pass
+                continue
+        return stake_added, trigger_hits
+
+    async def _maybe_handle_new_block(
+        self,
+        subtensor: AsyncSubtensor,
+        last_hash: str | None,
+        last_block: int,
+    ) -> tuple[str | None, int]:
+        """
+        Head check + detect trigger buys from included block.
+
+        Critical for index lag: fire sells with the *existing* presign FIRST,
+        then refresh presign afterward. Never block the sell path on stake RPC.
+        """
+        head_hash = await subtensor.substrate.get_chain_head()
+        if not head_hash or head_hash == last_hash:
+            return last_hash, last_block
+        block = await subtensor.substrate.get_block_number(head_hash)
+        if block <= last_block:
+            return head_hash, last_block
+
+        self._block_done.clear()
+        self._current_block = block
+
+        # 1) Detect + submit immediately (warm presign).
+        stake_n, trig_n = await self._scan_block_events(subtensor, head_hash, block)
+        print(
+            f"[unstake] new block #{block} — StakeAdded={stake_n} "
+            f"trigger_hits={trig_n} held={sorted(self._held_netuids)}"
+        )
+
+        # 2) Warm next sells off the critical path.
+        need_presign = (
+            not self._presigned_raw
+            or (block - self._last_presign_block) >= self._presign_every
+        )
+        if need_presign:
+            await self._refresh_presign(subtensor, block)
+            self._last_presign_block = block
+        return head_hash, block
+
+    def _use_mempool(self) -> bool:
+        # Mempool is required to sell while TX is still pending.
+        # auto/on → on; only explicit off disables it.
+        return MEMPOOL_MODE != "off"
+
+    async def _main_loop(self, subtensor: AsyncSubtensor) -> None:
+        """
+        Decoupled timings (RPC budget stays flat/lower, lag drops):
+          - tick 0.25s: no RPC, keeps head checks snappy
+          - head every 0.5s: cheap get_chain_head only; heavy work on new block
+          - mempool on its own interval; rate-limit only pauses mempool, not head
+        Target: sell lands in buy_block+1 (index diff ≈ 1) via fast block path,
+        or same/next block when mempool sees the pending TX.
+        """
+        public = self._is_public_entrypoint()
+        if MEMPOOL_POLL_SEC > 0:
+            mempool_min = MEMPOOL_POLL_SEC
+        else:
+            mempool_min = 1.5 if public else 0.05
+        mempool_max = max(mempool_min * 6, 6.0 if public else 2.0)
+        mempool_every = mempool_min
+        success_streak = 0
+        mempool_cooldown_until = 0.0
+        last_mempool_at = 0.0
+        last_hash: str | None = None
+        last_block = self._current_block
+        # Head must stay fast even when mempool is cooling — this kills +3 lag.
+        head_every_sec = 0.5
+        last_head_check = 0.0
+        tick_sec = 0.25
+        use_mempool = self._use_mempool()
+
+        print(
+            f"[unstake] hybrid loop  mempool={'ON' if use_mempool else 'OFF'}  "
+            f"mempool_every={mempool_every:.2f}s  "
+            f"head_every={head_every_sec:.2f}s  tick={tick_sec:.2f}s  "
+            f"presign_every={self._presign_every}  "
+            f"triggers={len(self._unstake_ids)}"
+        )
+
+        while True:
+            self._maybe_reload_env()
+            now = time.monotonic()
+
+            # ── Head / block path (independent of mempool backoff) ──────────
+            if (now - last_head_check) >= head_every_sec:
+                last_head_check = now
+                try:
+                    last_hash, last_block = await self._maybe_handle_new_block(
+                        subtensor, last_hash, last_block,
+                    )
+                except Exception as exc:
+                    if self._rpc_limited(exc):
+                        # Brief pause on head only; do not inflate mempool interval.
+                        await asyncio.sleep(1.0)
+                    else:
+                        print(f"[unstake] block maintenance error: {exc}")
+
+            # ── Mempool path (own cadence; cooldown never stalls head) ───────
+            now = time.monotonic()
+            if (
+                use_mempool
+                and now >= mempool_cooldown_until
+                and (now - last_mempool_at) >= mempool_every
+            ):
+                last_mempool_at = now
+                try:
+                    await self._scan_mempool_once(subtensor)
+                    success_streak += 1
+                    if success_streak >= 8 and mempool_every > mempool_min + 1e-6:
+                        mempool_every = max(mempool_min, mempool_every * 0.9)
+                        success_streak = 0
+                        print(f"[unstake] mempool interval → {mempool_every:.2f}s")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if self._rpc_limited(exc):
+                        old = mempool_every
+                        mempool_every = min(
+                            mempool_max, max(mempool_every * 1.5, mempool_min + 0.25)
+                        )
+                        mempool_cooldown_until = time.monotonic() + mempool_every
+                        success_streak = 0
+                        if time.monotonic() - self._poll_log_at >= 3.0:
+                            self._poll_log_at = time.monotonic()
+                            print(
+                                f"[unstake] mempool limited — interval "
+                                f"{old:.2f}s → {mempool_every:.2f}s "
+                                f"(head path unchanged @ {head_every_sec:.1f}s)"
+                            )
+                    else:
+                        print(f"[unstake] mempool error: {exc}")
+                        mempool_cooldown_until = time.monotonic() + 0.5
+
+            await asyncio.sleep(tick_sec)
 
     async def run(self) -> None:
         print(f"[unstake] MAX-SPEED mode — {len(self._unstake_ids)} trigger address(es)")
+        if not self._unstake_ids:
+            print("[unstake] WARNING: zero decoded trigger AccountIds — sells will never fire")
         for addr in os.getenv("UNSTAKE_ADDRESSES", "").split(","):
             a = addr.strip()
             if a:
-                print(f"[unstake]   {a}")
-        print(f"[unstake] RPC: {self.network}  tip={self.tip} RAO  era={self._sell_era_period}\n")
+                ok = "ok" if self._account_id_from_ss58(a) else "BAD"
+                print(f"[unstake]   [{ok}] {a}")
+        print(
+            f"[unstake] RPC: {self.network}  "
+            f"era={self._sell_era_period}  "
+            f"presign_every={self._presign_every} blocks  "
+            f"held_will_refresh_on_presign"
+        )
+        print(
+            "[unstake] Detect: MEMPOOL + block extrinsics/events "
+            "(mempool pause on rate-limit, never fully disabled unless MEMPOOL_MODE=off)\n"
+        )
 
         async with AsyncSubtensor(network=self.network) as subtensor:
             block = await subtensor.get_current_block()
             await self._refresh_presign(subtensor, block)
-            block_task = asyncio.create_task(self._block_loop(subtensor), name="unstake-block")
-            try:
-                await self._mempool_loop(subtensor)
-            finally:
-                block_task.cancel()
-                try:
-                    await block_task
-                except asyncio.CancelledError:
-                    pass
+            self._last_presign_block = block
+            await self._main_loop(subtensor)
 
 
 # ── Copy-trade watcher ─────────────────────────────────────────────────────────
@@ -1344,8 +1744,17 @@ class CopyTradeWatcher:
                     # ── Scan mempool with known block (no extra RPC) ──────────
                     await self._scan_mempool(subtensor, pending_hexes, current_block)
 
-                    if MEMPOOL_POLL_SEC > 0:
-                        await asyncio.sleep(MEMPOOL_POLL_SEC)
+                    # Floor avoids hammering public RPCs when MEMPOOL_POLL_SEC=0.
+                    await asyncio.sleep(
+                        MEMPOOL_POLL_SEC if MEMPOOL_POLL_SEC > 0 else 0.02
+                    )
+
+                    # Surface rate-limit errors from the parallel fetch.
+                    if isinstance(fetch_results[0], Exception):
+                        err = str(fetch_results[0])
+                        if "work limit" in err.lower():
+                            print(f"[copy] mempool RPC limited — cooling down: {err}")
+                            await asyncio.sleep(1.0)
 
                     # ── Fast .env poll (no RPC calls) ─────────────────────────
                     # Detect SELL_NETUIDS / UNSTAKE_ADDRESSES / STAKE_ADDRESSES / NETUID changes
