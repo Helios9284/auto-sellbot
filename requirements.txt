@@ -1,0 +1,7 @@
+bittensor==9.12.2
+bittensor-wallet>=2.1.2
+python-dotenv==1.2.1
+substrate-interface>=1.7.0
+# bittensor requires scalecodec; async-substrate-interface 2.x forbids it (cyscale-only).
+# Pin 1.x so PM2 / imports do not raise RuntimeError on startup.
+async-substrate-interface>=1.5.6,<2
