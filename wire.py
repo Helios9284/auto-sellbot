@@ -40,7 +40,8 @@ _CALL_SIZES: dict[tuple[int, int], int] = {
     (SUBTENSOR_MODULE, UNSTAKE_ALL_IDX): 34,
 }
 
-_WIRE_DIGEST_BLAKE_BYTES = 4
+# 8 bytes: far fewer birthday collisions than 4 while still cheap to compute.
+_WIRE_DIGEST_BLAKE_BYTES = 8
 
 
 def read_compact(data: bytes, off: int) -> tuple[int, int]:
@@ -71,7 +72,8 @@ def extrinsic_wire_digest(ext_hex: str) -> str | None:
     return hashlib.blake2b(raw, digest_size=_WIRE_DIGEST_BLAKE_BYTES).hexdigest()
 
 
-def _root_call_offset(raw: bytes) -> int | None:
+def _walk_signed(raw: bytes) -> tuple[int, int, int, int] | None:
+    """Return (era_offset, root_call_offset, nonce, tip) for a signed extrinsic."""
     try:
         _, off = read_compact(raw, 0)
         if not (raw[off] & 0x80):
@@ -86,15 +88,74 @@ def _root_call_offset(raw: bytes) -> int | None:
             off += 65
         else:
             return None
+        era_off = off
         off += 1 if raw[off] == 0 else 2
-        _, off = read_compact(raw, off)
-        _, off = read_compact(raw, off)
+        nonce, off = read_compact(raw, off)
+        tip, off = read_compact(raw, off)
         off += 1
         if off + 1 >= len(raw):
             return None
-        return off
+        return era_off, off, nonce, tip
     except Exception:
         return None
+
+
+def _root_call_offset(raw: bytes) -> int | None:
+    walked = _walk_signed(raw)
+    return None if walked is None else walked[1]
+
+
+def _decode_era(raw: bytes, off: int) -> tuple[int, int] | None:
+    """Decode a SCALE MortalEra at `off`. None means immortal or malformed."""
+    if raw[off] == 0:
+        return None
+    if off + 2 > len(raw):
+        return None
+    encoded = raw[off] | (raw[off + 1] << 8)
+    period = 2 << (encoded % (1 << 4))
+    quantize_factor = max(period >> 12, 1)
+    phase = (encoded >> 4) * quantize_factor
+    if period < 4 or phase >= period:
+        return None
+    return period, phase
+
+
+def extract_era(ext_hex: str) -> tuple[int, int] | None:
+    """(period, phase) of the extrinsic's mortal era; None if immortal/unparseable."""
+    raw = _ext_bytes(ext_hex)
+    if raw is None:
+        return None
+    walked = _walk_signed(raw)
+    if walked is None:
+        return None
+    return _decode_era(raw, walked[0])
+
+
+def extract_fee_meta(ext_hex: str) -> tuple[int, int | None] | None:
+    """
+    (tip, era_period) of a signed extrinsic — the two fields that decide where the
+    block author puts it.
+
+    Priority is derived from the tip and is compared before era, which is compared
+    before queue position.  Reading these off a rival's tx is the only way to tell
+    whether it can be outranked without paying a tip of our own.
+    """
+    raw = _ext_bytes(ext_hex)
+    if raw is None:
+        return None
+    walked = _walk_signed(raw)
+    if walked is None:
+        return None
+    era = _decode_era(raw, walked[0])
+    return walked[3], (era[0] if era is not None else None)
+
+
+def extrinsic_hash(ext_hex: str) -> str | None:
+    """blake2-256 of the submitted extrinsic bytes — matches the node's tx hash."""
+    raw = _ext_bytes(ext_hex)
+    if raw is None:
+        return None
+    return "0x" + hashlib.blake2b(raw, digest_size=32).hexdigest()
 
 
 def extract_signer_account_id(ext_hex: str) -> bytes | None:
